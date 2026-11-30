@@ -109,7 +109,41 @@ def init_schema(conn: sqlite3.Connection) -> None:
           default_mode TEXT NOT NULL DEFAULT '缓变',
           step_threshold_ms INTEGER NOT NULL DEFAULT 5000,
           slew_rate_ppm INTEGER NOT NULL DEFAULT 200,
-          stamp_follow TEXT NOT NULL DEFAULT '跟新钟'
+          stamp_follow TEXT NOT NULL DEFAULT '跟新钟',
+          source_down_policy TEXT NOT NULL DEFAULT '冻结',
+          auto_unfreeze INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS reach_audit (
+          id INTEGER PRIMARY KEY,
+          at TEXT NOT NULL,
+          ticket_id INTEGER,
+          device_id INTEGER,
+          event TEXT NOT NULL,
+          policy TEXT,
+          source_id INTEGER,
+          origin_source_id INTEGER,
+          target_source_id INTEGER,
+          frozen INTEGER NOT NULL DEFAULT 0,
+          allowed INTEGER NOT NULL DEFAULT 0,
+          target_ms INTEGER,
+          source_version INTEGER NOT NULL DEFAULT 0,
+          detail TEXT
         );
         """
     )
+    # 旧库增量迁移：给在途单补冻结/属源追踪列（幂等）
+    _ensure_column(conn, "sync_tickets", "frozen", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(conn, "sync_tickets", "frozen_reason", "TEXT")
+    _ensure_column(conn, "sync_tickets", "origin_source_id", "INTEGER")
+    _ensure_column(conn, "sync_tickets", "source_version", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(conn, "clock_rules", "source_down_policy", "TEXT NOT NULL DEFAULT '冻结'")
+    _ensure_column(conn, "clock_rules", "auto_unfreeze", "INTEGER NOT NULL DEFAULT 0")
+    conn.execute(
+        "UPDATE sync_tickets SET origin_source_id = source_id WHERE origin_source_id IS NULL"
+    )
+
+
+def _ensure_column(conn: sqlite3.Connection, table: str, column: str, decl: str) -> None:
+    cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    if column not in cols:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")

@@ -3,6 +3,9 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 from app.db import db
 from app.services.common import now_iso, row_to_dict
+from app.services.reach import (
+    get_rules, relock_to_source, write_audit,
+)
 
 router = APIRouter(tags=["校时单"])
 
@@ -40,8 +43,10 @@ def open_ticket(body: OpenSync):
         target = device["local_ms"] + source["offset_ms"]
         cur = conn.execute(
             """
-            INSERT INTO sync_tickets(device_id, source_id, mode, status, target_ms, locked_offset_ms, opened_at, detail)
-            VALUES (?,?,?,?,?,?,?,?)
+            INSERT INTO sync_tickets(device_id, source_id, mode, status, target_ms,
+                                     locked_offset_ms, opened_at, detail,
+                                     origin_source_id, source_version, frozen)
+            VALUES (?,?,?,?,?,?,?,?,?,0,0)
             """,
             (
                 body.device_id,
@@ -52,15 +57,22 @@ def open_ticket(body: OpenSync):
                 source["offset_ms"],
                 now_iso(),
                 f"开单模式={body.mode}",
+                body.source_id,
             ),
         )
         tid = cur.lastrowid
         conn.execute("UPDATE devices SET sync_state=? WHERE id=?", ("校时中", body.device_id))
+        ticket = row_to_dict(conn.execute("SELECT * FROM sync_tickets WHERE id=?", (tid,)).fetchone())
         conn.execute(
             "INSERT INTO align_bucket(kind, ref_id, projection, at) VALUES (?,?,?,?)",
-            ("校时单", tid, f"在途/{body.mode}/目标{target}", now_iso()),
+            ("校时单", tid, f"在途/{body.mode}/目标{target}/属源{body.source_id}", now_iso()),
         )
-        return row_to_dict(conn.execute("SELECT * FROM sync_tickets WHERE id=?", (tid,)).fetchone())
+        write_audit(conn, event="开单", ticket=ticket,
+                    policy=get_rules(conn)["source_down_policy"],
+                    source_id=body.source_id, origin_source_id=body.source_id,
+                    target_source_id=body.source_id, frozen=0, allowed=1,
+                    target_ms=target, source_version=0, detail=f"开单钉源#{body.source_id}")
+        return ticket
 
 
 @router.post("/校时单/{ticket_id}/收口")
@@ -93,3 +105,53 @@ def rollback_ticket(ticket_id: int):
         )
         conn.execute("UPDATE devices SET sync_state=? WHERE id=?", ("空闲", t["device_id"]))
         return row_to_dict(conn.execute("SELECT * FROM sync_tickets WHERE id=?", (ticket_id,)).fetchone())
+
+
+@router.post("/校时单/{ticket_id}/解冻")
+def unfreeze_ticket(ticket_id: int):
+    """冻结臂的显式解冻：源恢复也不自动放行，必须人工解冻（除非钟规 auto_unfreeze 明示）。"""
+    with db() as conn:
+        t = conn.execute("SELECT * FROM sync_tickets WHERE id=?", (ticket_id,)).fetchone()
+        if not t:
+            raise HTTPException(404, "校时单不存在")
+        if t["status"] != "在途":
+            raise HTTPException(409, "仅在途单可解冻")
+        if not t["frozen"]:
+            raise HTTPException(409, "本单未冻结")
+        source = conn.execute("SELECT * FROM sources WHERE id=?", (t["source_id"],)).fetchone()
+        if not source or not source["reachable"]:
+            raise HTTPException(409, "所属源仍不可达，不能解冻")
+        conn.execute("UPDATE sync_tickets SET frozen=0, frozen_reason=NULL WHERE id=?", (ticket_id,))
+        refreshed = row_to_dict(conn.execute("SELECT * FROM sync_tickets WHERE id=?", (ticket_id,)).fetchone())
+        write_audit(conn, event="人工解冻", ticket=refreshed,
+                    policy=get_rules(conn)["source_down_policy"],
+                    source_id=refreshed["source_id"], origin_source_id=refreshed["origin_source_id"],
+                    target_source_id=refreshed["source_id"], frozen=0, allowed=1,
+                    target_ms=refreshed["target_ms"], source_version=refreshed["source_version"],
+                    detail="显式解冻放行")
+        return refreshed
+
+
+class ManualSwitch(BaseModel):
+    source_id: int = Field(description="切到的可达备源 id")
+
+
+@router.post("/校时单/{ticket_id}/切源")
+def switch_ticket_source(ticket_id: int, body: ManualSwitch):
+    """手动把在途单切到另一路可达源并重锁目标（同一事务，失败回滚）。"""
+    with db() as conn:
+        t = conn.execute("SELECT * FROM sync_tickets WHERE id=?", (ticket_id,)).fetchone()
+        if not t:
+            raise HTTPException(404, "校时单不存在")
+        if t["status"] != "在途":
+            raise HTTPException(409, "仅在途单可切源")
+        if body.source_id == t["source_id"]:
+            raise HTTPException(400, "已钉在该源上")
+        new_source = conn.execute("SELECT * FROM sources WHERE id=?", (body.source_id,)).fetchone()
+        if not new_source:
+            raise HTTPException(404, "目标源不存在")
+        if not new_source["reachable"]:
+            raise HTTPException(409, "目标源不可达，不能切源")
+        return relock_to_source(conn, row_to_dict(t), row_to_dict(new_source),
+                                policy=get_rules(conn)["source_down_policy"],
+                                event="人工切源重锁", detail=f"人工切到源#{new_source['id']}")

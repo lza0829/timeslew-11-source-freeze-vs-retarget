@@ -43,6 +43,10 @@ export default function Align() {
   const tickets = data.校时单 || [];
   const stamps = data.写戳 || [];
   const drifts = data.漂移 || [];
+  const sourceName = (id) => {
+    const s = sources.find((x) => x.id === id);
+    return s ? `${s.id}·${s.name}` : `源#${id}`;
+  };
 
   return (
     <div>
@@ -149,6 +153,7 @@ export default function Align() {
                 <tr>
                   <th>单号</th>
                   <th>模式</th>
+                  <th>source 属源</th>
                   <th>目标</th>
                   <th>状态</th>
                 </tr>
@@ -158,6 +163,13 @@ export default function Align() {
                   <tr key={t.id}>
                     <td className="mono">#{t.id} · 设备{t.device_id}</td>
                     <td>{t.mode}</td>
+                    <td className="mono">
+                      {sourceName(t.source_id)}
+                      {t.origin_source_id && t.origin_source_id !== t.source_id && (
+                        <div className="muted" style={{ fontSize: "0.7rem" }}>原 {sourceName(t.origin_source_id)} · v{t.source_version}</div>
+                      )}
+                      {t.frozen ? <div className="badge warn" style={{ marginTop: "0.2rem" }}>冻结</div> : null}
+                    </td>
                     <td className="mono">{t.target_ms}</td>
                     <td>
                       <span className={t.status === "在途" ? "badge busy" : t.status === "已收口" ? "badge ok" : "badge"}>

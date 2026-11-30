@@ -3,6 +3,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 from app.db import db
 from app.services.common import now_iso, row_to_dict
+from app.services.reach import gate_ticket
 
 router = APIRouter(tags=["拧表轨"])
 
@@ -27,6 +28,8 @@ def run_slew(ticket_id: int, body: SlewTick):
             raise HTTPException(409, "校时单不在途")
         if t["mode"] != "缓变":
             raise HTTPException(409, "本单不是缓变模式")
+        # 统一放行闸门：冻结/源不可达按钟规口径处理，可能在本事务内切源重锁，取刷新后的票据
+        t = gate_ticket(conn, row_to_dict(t), action="拧表")
         rules = conn.execute("SELECT * FROM clock_rules WHERE id=1").fetchone()
         d = conn.execute("SELECT * FROM devices WHERE id=?", (t["device_id"],)).fetchone()
         remain = t["target_ms"] - d["local_ms"]
